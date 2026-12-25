@@ -495,7 +495,7 @@ static void test_fault_injection(void)
 	int8_t g_llr[1280];
 	assert(nr_pdsch_tb_encode(tb, 256, 0, 2, 1280, s_enc) == 0);
 	for (int i = 0; i < 1280; i++) g_llr[i] = s_enc[i] ? -120 : 120;
-	for (int i = 0; i < 400; i++) g_llr[i] = -g_llr[i];
+	for (int i = 0; i < 400; i++) g_llr[i] = (int8_t)(-g_llr[i]);
 	assert(nr_pdsch_tb_decode(g_llr, 1280, 256, 0, 2, NR_LDPC_MAX_ITERS, &lw, tb_out) != 0);
 
 	/* (d) Wrong PCI scrambling in full RF pipeline must fail. */
@@ -521,6 +521,29 @@ static void test_fault_injection(void)
 	printf("[PASS] Test 7: Delta #27 fault-injection proofs (5/5 rejected cleanly)\n");
 }
 
+static void test_slot_cycle_alignment(void)
+{
+	static const int32_t ppbs[3] = {0, 20000, -20000};
+	static const uint64_t wraps[3] = {0ULL, 1ULL, 5ULL};
+	const uint64_t t_pss = 10000000ULL;
+	const double dt_us = 2500.0;
+	const double lead_us = 40.0;
+	for (int p = 0; p < 3; p++) {
+		const int32_t ppb = ppbs[p];
+		const double scale = 1.0 + (double)ppb * 1e-9;
+		const double period_cyc = 20.0 * 240000.0 * scale;
+		for (int w = 0; w < 3; w++) {
+			const uint64_t now_cyc = (uint64_t)((double)t_pss + (double)wraps[w] * period_cyc);
+			uint64_t target = 0;
+			double slot_start = 0.0;
+			nr_align_slot_cycles(t_pss, dt_us, lead_us, ppb, now_cyc, &target, &slot_start);
+			assert(target >= now_cyc + 480000ULL);
+			assert(fabs((slot_start - (double)target) - lead_us * 240.0 * scale) < 1.0);
+		}
+	}
+	printf("[PASS] Test 8: Slot cycle wrap-around alignment (9 cases)\n");
+}
+
 int main(void)
 {
 	test_crc_golden();
@@ -530,6 +553,7 @@ int main(void)
 	test_uper_sib1();
 	test_rf_end_to_end();
 	test_fault_injection();
-	printf("ALL 7 NR SIB1 TESTS PASSED\n");
+	test_slot_cycle_alignment();
+	printf("ALL 8 NR SIB1 TESTS PASSED\n");
 	return 0;
 }

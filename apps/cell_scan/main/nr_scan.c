@@ -166,14 +166,19 @@ static void nr_decode_sib1(struct nr_found *f, uint64_t t_pss, int32_t ppb)
 			const int frame_step = sfn_delta + 2 * (attempt >> 1);
 			const double dt_us = nr_slot_delta_us(f->c.half, l_ssb, f->u, frame_step,
 							      target_slot, f->c.scs);
-			const int64_t target_cyc = (int64_t)t_pss +
-						   (int64_t)llround((dt_us - lead_us) * 240.0);
+			uint64_t target_cyc = 0;
+			double slot_start_cyc = 0.0;
+			nr_align_slot_cycles(t_pss, dt_us, (double)lead_us, ppb, sdr_cycles64(),
+					     &target_cyc, &slot_start_cyc);
 			uint64_t t0 = 0;
-			if (capture_slot_iq(rate, (uint64_t)target_cyc, 20, ppb,
+			if (capture_slot_iq(rate, target_cyc, 20, ppb,
 					    &burst, &span, &view, &t0) != 0) {
 				continue;
 			}
-			const double slot_start_cyc = (double)t_pss + dt_us * 240.0;
+			const double period_cyc = 20.0 * 240000.0 * (1.0 + (double)ppb * 1e-9);
+			for (int k = 0; k < 16 && slot_start_cyc < (double)t0; k++) {
+				slot_start_cyc += period_cyc;
+			}
 			const double slot_off_cyc = slot_start_cyc - (double)t0;
 			nr_slot_params_t sp = {
 				.pci = f->c.pci,

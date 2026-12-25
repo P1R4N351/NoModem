@@ -203,7 +203,7 @@ int nr_ssb(const uint32_t *words, int n, int at, int nid2, float hz, int u, floa
 	out->snr_db = 10.0f * log10f(c.metric / (1.001f - c.metric));
 	/* The block at 8 (16) MS/s, centred: x, then the tones y. */
 	const int d2 = 2 / u, start = from + c.pos * d - 24 * d2;
-	out->pss_raw_pos = from + c.pos * d;
+	out->pss_raw_pos = from + c.pos * d + (d - d2);
 	float *y = mem[1], h[2 * 127], z[2 * 127];
 	x = mem[0];
 	if (nr_mix(words, n, start, d2, hz + out->cfo_hz, x, 2335) < 2325) return 0;
