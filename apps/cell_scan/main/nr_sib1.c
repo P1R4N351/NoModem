@@ -169,8 +169,12 @@ int nr_sib1_parse(const uint8_t *buf, int size_bytes, nr_sib1_info_t *out)
 	for (int i = 0; i < n_info; i++) {
 		if (parse_plmn_id_info(&r, i, out) != 0) {
 			/* Keep valid first entry if an optional trailing extension confused subsequent entries. */
-			return (i > 0 && out->nplmn > 0) ? 0 : -1;
+			if (i > 0 && out->nplmn > 0) return 0;
+			memset(out, 0, sizeof(*out));
+			return -1;
 		}
 	}
-	return (out->nplmn > 0 && !r.bad) ? 0 : -1;
+	if (out->nplmn > 0 && !r.bad) return 0;
+	memset(out, 0, sizeof(*out));
+	return -1;
 }

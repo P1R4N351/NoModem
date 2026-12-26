@@ -544,6 +544,74 @@ static void test_slot_cycle_alignment(void)
 	printf("[PASS] Test 8: Slot cycle wrap-around alignment (9 cases)\n");
 }
 
+static void assert_result_cleared(const nr_sib1_result_t *res)
+{
+	assert(!res->ok);
+	assert(res->sib1.nplmn == 0);
+	assert(!res->sib1.has_tac);
+	assert(res->sib1.tac == 0u);
+	assert(res->sib1.cell_id == 0ULL);
+	assert(!res->sib1.has_qrxlevmin);
+}
+
+static void test_sequential_arena_isolation(void)
+{
+	static uint8_t arena[168000];
+	static uint32_t iq16[16380];
+	static uint32_t iq40[30000];
+	static const uint8_t FIX1[] = {0x60, 0x01, 0x0d, 0x70, 0x18, 0x4c, 0x42, 0x82, 0x02, 0x46, 0x8a, 0xc0, 0xe3, 0x45, 0x67, 0x89, 0xab, 0x00, 0x00};
+	static const uint8_t FIX2[] = {0x40, 0x00, 0x08, 0x64, 0xc4, 0x01, 0x93, 0x10, 0x08, 0x00, 0x01, 0x08, 0x00, 0x48, 0xd1, 0x59, 0xc0, 0x00, 0x00};
+	uint8_t bad_uber[sizeof(FIX1)];
+	memcpy(bad_uber, FIX1, sizeof(FIX1));
+	bad_uber[5] |= 0x3Cu; /* corrupt PLMN MCC[0] nibble (bit 42) to invalid BCD 0xF */
+
+	nr_sib1_info_t probe;
+	assert(nr_sib1_parse(bad_uber, (int)sizeof(bad_uber), &probe) != 0);
+	assert(probe.nplmn == 0 && !probe.has_qrxlevmin);
+
+	nr_slot_params_t sp_a = {.pci = 123, .scs_common = 15, .slot_idx = 0, .dmrs_pos = 2,
+				 .first_sym_c0 = 0, .freq_off_hz = 12000.0f, .slot_start_raw = 300.0f,
+				 .c0 = {1, 24, 2, 0}};
+	nr_dci_1_0_si_t dci_a = {.rb_start = 0, .l_rbs = 24, .tdra = 0, .vrb_interleaved = 1,
+				 .mcs = 2, .rv = 0, .si_ind = 0, .al = 4, .cce_idx = 0};
+	nr_iq_view_t v_a = {.words = {iq16}, .counts = {16380}, .n_segs = 1, .total = 16380, .fs_hz = 16e6f};
+	nr_sib1_result_t res;
+	memset(&res, 0, sizeof(res));
+
+	/* 1. Cell A valid decode. */
+	synth_qpsk_grid_and_iq(&sp_a, &dci_a, FIX1, (int)sizeof(FIX1), 16e6f, 10.0f, 300.0f, iq16, 16380);
+	assert(nr_decode_sib1_slot(&v_a, &sp_a, arena, sizeof(arena), &res) == 0 && res.ok);
+	assert(res.sib1.plmn[0].mcc == 310 && res.sib1.plmn[0].mnc == 410);
+	assert(res.sib1.has_tac && res.sib1.tac == 0x123456u && res.sib1.cell_id == 0x1A2B3C4D5ULL);
+
+	/* 2. Reaches PDSCH + UPER validation and fails: must not retain Cell A fields. */
+	synth_qpsk_grid_and_iq(&sp_a, &dci_a, bad_uber, (int)sizeof(bad_uber), 16e6f, 12.0f, 300.0f, iq16, 16380);
+	assert(nr_decode_sib1_slot(&v_a, &sp_a, arena, sizeof(arena), &res) != 0);
+	assert_result_cleared(&res);
+
+	/* 3. Cell A valid decode followed by early PDCCH failure (wrong PCI): must clear res. */
+	synth_qpsk_grid_and_iq(&sp_a, &dci_a, FIX1, (int)sizeof(FIX1), 16e6f, 10.0f, 300.0f, iq16, 16380);
+	assert(nr_decode_sib1_slot(&v_a, &sp_a, arena, sizeof(arena), &res) == 0 && res.ok);
+	nr_slot_params_t sp_bad = sp_a;
+	sp_bad.pci = 124;
+	assert(nr_decode_sib1_slot(&v_a, &sp_bad, arena, sizeof(arena), &res) != 0);
+	assert_result_cleared(&res);
+
+	/* 4. Cell B valid decode on the same arena and result struct. */
+	nr_slot_params_t sp_b = {.pci = 456, .scs_common = 30, .slot_idx = 1, .dmrs_pos = 3,
+				 .first_sym_c0 = 0, .freq_off_hz = -18000.0f, .slot_start_raw = 500.0f,
+				 .c0 = {1, 48, 1, 12}};
+	nr_dci_1_0_si_t dci_b = {.rb_start = 4, .l_rbs = 24, .tdra = 0, .vrb_interleaved = 0,
+				 .mcs = 1, .rv = 2, .si_ind = 0, .al = 8, .cce_idx = 0};
+	synth_qpsk_grid_and_iq(&sp_b, &dci_b, FIX2, (int)sizeof(FIX2), 40e6f, 10.0f, 500.0f, iq40, 30000);
+	nr_iq_view_t v_b = {.words = {iq40, iq40 + 15360}, .counts = {15360, 30000 - 15360},
+			    .n_segs = 2, .total = 30000, .fs_hz = 40e6f};
+	assert(nr_decode_sib1_slot(&v_b, &sp_b, arena, sizeof(arena), &res) == 0 && res.ok);
+	assert(res.sib1.nplmn == 2 && res.sib1.plmn[0].mcc == 262 && res.sib1.plmn[0].mnc == 1 && res.sib1.plmn[1].mnc == 2);
+	assert(res.sib1.has_tac && res.sib1.tac == 0x000042u && res.sib1.cell_id == 0x001234567ULL);
+	printf("[PASS] Test 9: Sequential arena isolation (A -> bad UPER -> A -> bad PCI -> B)\n");
+}
+
 int main(void)
 {
 	test_crc_golden();
@@ -554,6 +622,7 @@ int main(void)
 	test_rf_end_to_end();
 	test_fault_injection();
 	test_slot_cycle_alignment();
-	printf("ALL 8 NR SIB1 TESTS PASSED\n");
+	test_sequential_arena_isolation();
+	printf("ALL 9 NR SIB1 TESTS PASSED\n");
 	return 0;
 }

@@ -190,7 +190,7 @@ static void nr_decode_sib1(struct nr_found *f, uint64_t t_pss, int32_t ppb)
 				.slot_start_raw = (float)(slot_off_cyc * ((double)fs_hz / 240e6)),
 				.c0 = c0,
 			};
-			nr_sib1_result_t res;
+			nr_sib1_result_t res = {0};
 			if (nr_decode_sib1_slot(&view, &sp, arena, arena_bytes, &res) == 0 && res.ok) {
 				f->sib1 = true;
 				f->si = res.sib1;

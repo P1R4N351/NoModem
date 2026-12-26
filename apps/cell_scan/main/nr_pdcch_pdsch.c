@@ -650,6 +650,7 @@ int nr_decode_sib1_slot(const nr_iq_view_t *iq, const nr_slot_params_t *p,
 	const size_t pdcch_need = fft_bytes + c0_bytes + ellr_bytes + sizeof(nr_polar_work_t);
 	const size_t pdsch_pre = fft_bytes + (size_t)NR_PDSCH_SCRATCH_FLOATS * sizeof(float) +
 				 (size_t)NR_PDSCH_MAX_G_LLR;
+	if (res) memset(res, 0, sizeof(*res));
 	if (!iq || !p || !arena || !res || arena_bytes < pdcch_need || arena_bytes <= pdsch_pre) {
 		return -1;
 	}
@@ -675,6 +676,8 @@ int nr_decode_sib1_slot(const nr_iq_view_t *iq, const nr_slot_params_t *p,
 	if (ldpc_off >= arena_bytes) return -1;
 	nr_ldpc_work_t lw;
 	if (nr_ldpc_work_init(&lw, base + ldpc_off, arena_bytes - ldpc_off) < 0) return -1;
-	return nr_pdsch_decode_sib1(iq, p, &dci, timing_adj, &lw, fft_buf,
-				    scratch, g_llr, res);
+	const int rc = nr_pdsch_decode_sib1(iq, p, &dci, timing_adj, &lw, fft_buf,
+					   scratch, g_llr, res);
+	if (rc != 0) memset(res, 0, sizeof(*res));
+	return rc;
 }
