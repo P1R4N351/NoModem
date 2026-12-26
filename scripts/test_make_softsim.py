@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 import re
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -139,6 +141,57 @@ class MakeSoftSimTests(unittest.TestCase):
             bad_run = subprocess.run([str(d / "check"), bad, (KI_HEX + OPC_HEX).lower()], check=False)
             self.assertEqual(bad_run.returncode, 19)
 
+
+    def test_write_private_enforces_0600_on_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            out_f = d / "profile.txt"
+            out_f.write_text("old-profile\n", encoding="utf-8")
+            os.chmod(out_f, 0o644)
+            self.assertEqual(stat.S_IMODE(out_f.stat().st_mode), 0o644)
+            make_softsim._write_private(out_f, "new-profile\n")
+            self.assertEqual(stat.S_IMODE(out_f.stat().st_mode), 0o600)
+            self.assertEqual(out_f.read_text(encoding="utf-8"), "new-profile\n")
+            self.assertEqual(list(d.iterdir()), [out_f])
+
+    def test_write_private_preserves_existing_on_write_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            out_f = d / "profile.txt"
+            out_f.write_text("existing-secret\n", encoding="utf-8")
+            os.chmod(out_f, 0o600)
+            real_fdopen = os.fdopen
+
+            class FailFlushHandle:
+                def __init__(self, inner) -> None:
+                    self._inner = inner
+
+                def write(self, data: str) -> int:
+                    return self._inner.write(data)
+
+                def flush(self) -> None:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+
+                def fileno(self) -> int:
+                    return self._inner.fileno()
+
+                def __enter__(self):
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return self._inner.__exit__(exc_type, exc, tb)
+
+            with mock.patch(
+                "make_softsim.os.fdopen",
+                side_effect=lambda fd, *a, **kw: FailFlushHandle(real_fdopen(fd, *a, **kw)),
+            ):
+                with self.assertRaises(OSError) as ctx:
+                    make_softsim._write_private(out_f, "replacement\n")
+            self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+            self.assertEqual(out_f.read_text(encoding="utf-8"), "existing-secret\n")
+            self.assertEqual(stat.S_IMODE(out_f.stat().st_mode), 0o600)
+            self.assertEqual(list(d.iterdir()), [out_f])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
