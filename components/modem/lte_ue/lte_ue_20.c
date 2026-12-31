@@ -141,7 +141,7 @@ static int radio_prepare(void)
 	int ret = esp_sdr_set_freq_corr_ppb(xtal_ppb);
 
 	if (ret != 0 && ret != -ERANGE) return ret;
-	(void)esp_sdr_rx_set_gain(40);
+	(void)esp_sdr_rx_set_gain(lte_ue_get_rx_gain() >= 0 ? lte_ue_get_rx_gain() : 40);
 	esp_sdr_fastlock_enable(1);
 	return lte20_rx_tune();
 }
@@ -171,7 +171,8 @@ static uint32_t sf_after(uint32_t lead_us)
 /* When an uplink subframe has to leave the antenna, on this CPU's cycle counter. */
 static uint32_t uplink_at(uint32_t sf, int ta)
 {
-	return (uint32_t)radio_cycle(sf) - (uint32_t)(ta * 125);
+	const int64_t off = (int64_t)lte_ue_get_ul_offset_us() * (int64_t)cycles_per_us;
+	return (uint32_t)((int64_t)radio_cycle(sf) + off - (int64_t)(ta * 125));
 }
 
 /* The encoded block's samples, with the uplink's CFO. */
@@ -1192,16 +1193,288 @@ static void session(struct rach_dl_state *dl)
 	}
 }
 
+static uint32_t msg3_dl_hint_sf;
+
+static int msg3_pusch_map(unsigned rb_start, unsigned rb_count, unsigned *render_rb, int *shift)
+{
+	const int ret = lte20_pusch_map(rb_start, rb_count, render_rb, shift);
+	if (ret != 0) return ret;
+	if ((int)rb_start >= LTE20_RENDER_OFFSET &&
+	    (int)(rb_start + rb_count) <= LTE20_RENDER_OFFSET + LTE20_RENDER_PRB) {
+		*render_rb = (unsigned)((int)rb_start - LTE20_RENDER_OFFSET);
+		*shift = 0;
+	}
+	return 0;
+}
+
+static int msg3_apply_adapt(const struct lte20_control *c4, uint32_t *rb_start, uint32_t *rb_count,
+			    unsigned *mcs, unsigned *render_rb, int *shift, unsigned *dmrs,
+			    unsigned *adapt_rv, bool *have_adapt)
+{
+	if (!c4->ul_found || c4->ul.hopping) {
+		*have_adapt = false;
+		*dmrs = 0U;
+		return 0;
+	}
+	const uint32_t nm = c4->ul.mcs < 29U ? c4->ul.mcs : *mcs;
+	const uint32_t nr = c4->ul.mcs < 29U ? c4->ul.nprb : *rb_count;
+	unsigned r_out = 0U;
+	int s_out = 0;
+
+	if (msg3_pusch_map(c4->ul.rb_start, nr, &r_out, &s_out) != 0) {
+		*have_adapt = false;
+		*dmrs = 0U;
+		return -EINVAL;
+	}
+	*rb_start = c4->ul.rb_start;
+	*rb_count = nr;
+	*mcs = nm;
+	*render_rb = r_out;
+	*shift = s_out;
+	*dmrs = c4->ul.dmrs;
+	*adapt_rv = c4->ul.mcs < 29U ? 0U : (unsigned)(c4->ul.mcs - 28U);
+	*have_adapt = true;
+	return 0;
+}
+
+static int msg3_prestage_next(const uint8_t *ccch, const struct esp_sdr_rar *rar,
+			      uint32_t next_sf, uint32_t fb_sf, unsigned render_rb,
+			      uint32_t rb_count, unsigned mcs, unsigned rv)
+{
+	const int64_t fb_us = (int64_t)(lte20_rx_cycle(&cell, fb_sf) - sdr_cycles64()) / (int64_t)cycles_per_us;
+	if (fb_us < 1300) return 0;
+	struct esp_sdr_pusch_allocation ng = pusch(next_sf, render_rb, rb_count, mcs);
+
+	ng.rnti = rar->temp_crnti;
+	ng.rv = rv;
+	ng.n_dmrs = 0U;
+	if (msg3_real_encode_request(&ng, ccch) != 0) return 0;
+	const int64_t rem_fb = (int64_t)(lte20_rx_cycle(&cell, fb_sf) - sdr_cycles64()) / (int64_t)cycles_per_us;
+	if (rem_fb < 2250) return 1;
+	if (msg3_real_stage_begin(UL_CFO) != 0) return 0;
+	if (msg3_real_stage_finish() == 0 && msg3_real_stage_save_rx(LTE20_CTRL2_SAMPLES + 64U) == 0) return 2;
+	msg3_real_stage_cancel();
+	return 0;
+}
+
+static int msg3_encode_and_fire(const uint8_t *ccch, const struct esp_sdr_rar *rar,
+				uint32_t tx_sf, unsigned render_rb, uint32_t rb_count,
+				unsigned mcs, unsigned rv, unsigned dmrs, int shift,
+				int pre_mode, unsigned pre_render)
+{
+	const uint32_t target = uplink_at(tx_sf, (int)rar->timing_advance);
+	bool deadline_shift = false;
+	int ret = 0;
+
+	if (pre_mode == 2) {
+		const int s = shift + (int)render_rb - (int)pre_render;
+
+		ret = msg3_real_stage_finish_steps() > 0 ? msg3_real_stage_finish() : 0;
+		if (ret == 0 && dmrs != 0U) ret = msg3_real_stage_set_dmrs(dmrs);
+		if (ret == 0 && s != 0) {
+			deadline_shift = true;
+			ret = msg3_real_stage_shift_rb_deadline(s, target);
+		}
+	} else {
+		if (pre_mode != 1) {
+			struct esp_sdr_pusch_allocation grant = pusch(tx_sf, render_rb, rb_count, mcs);
+
+			grant.rnti = rar->temp_crnti;
+			grant.rv = rv;
+			grant.n_dmrs = (uint8_t)dmrs;
+			ret = msg3_real_encode_request(&grant, ccch);
+		}
+		if (ret == 0) ret = render_frame();
+		if (ret == 0 && shift != 0) {
+			deadline_shift = true;
+			ret = msg3_real_stage_shift_rb_deadline(shift, target);
+		}
+	}
+	if (ret == 0) ret = lte_fire_pusch(target, LTE20_UL_MHZ, LTE20_DL_MHZ);
+	if (ret != 0) msg3_real_stage_cancel();
+	if (deadline_shift) msg3_real_stage_shift_join();
+	return ret;
+}
+
+static bool rach20_post_fire_fb(const struct esp_sdr_rar *rar, unsigned k, unsigned max_rounds,
+				uint32_t tx_sf, uint32_t *rb_start, uint32_t *rb_count,
+				unsigned *mcs, unsigned *render_rb, int *shift,
+				unsigned *cur_dmrs, unsigned *adapt_rv, bool *have_adapt,
+				int *pre_mode)
+{
+	if (k + 1U < max_rounds && *pre_mode == 0) {
+		*have_adapt = false;
+		*cur_dmrs = 0U;
+		return false;
+	}
+#ifdef LTE20_WANT_CSS
+	const uint8_t fb_want = LTE20_WANT_UL | LTE20_WANT_PHICH | LTE20_WANT_CSS;
+#else
+	const uint8_t fb_want = LTE20_WANT_UL | LTE20_WANT_PHICH;
+#endif
+	struct lte20_control c4 = {.phich = 0};
+	struct esp_sdr_rx_span sp;
+	int st4 = 0;
+	const struct lte20_request rq = {
+		.rnti = rar->temp_crnti,
+		.want = fb_want,
+		.phich_prb = (uint8_t)*rb_start,
+		.phich_dmrs = (uint8_t)*cur_dmrs,
+	};
+	const int lr = lte20_rx_capture(&cell, tx_sf + 4U, LTE20_CTRL2_SAMPLES, &sp, &st4) == 0 ?
+		       lte20_control(&sp, st4, (tx_sf + 4U) % 10U, &rq, &c4) : -1;
+
+	if (*pre_mode == 2) msg3_real_stage_restore_rx(LTE20_CTRL2_SAMPLES + 64U);
+	if (lr == 0 && c4.phich == 1 && !c4.ul_found) {
+		msg3_dl_hint_sf = tx_sf + 12U;
+		if (*pre_mode == 2) msg3_real_stage_cancel();
+		*pre_mode = 0;
+		return true;
+	}
+	if (lr == 0) {
+		(void)msg3_apply_adapt(&c4, rb_start, rb_count, mcs, render_rb, shift, cur_dmrs, adapt_rv, have_adapt);
+	} else {
+		*have_adapt = false;
+		*cur_dmrs = 0U;
+	}
+	return false;
+}
+
+static int rach20_msg3_rounds(const uint8_t *ccch, const struct esp_sdr_rar *rar,
+			      uint32_t rar_sf, uint32_t *msg3_sf)
+{
+	static const uint8_t redundancy[] = {0, 2, 3, 1};
+	const unsigned delay = (rar->ul_grant >> 1) & 1U;
+	const unsigned max_rounds = lte20_sib2.max_msg3_tx ? CLAMP((unsigned)lte20_sib2.max_msg3_tx, 2U, 8U) : 6U;
+	unsigned mcs = (rar->ul_grant >> 5) & 15U, render_rb = 0, pre_render = 0, pre_mcs = 0, pre_rv = 0;
+	unsigned fired = 0, cur_dmrs = 0, adapt_rv = 0;
+	uint32_t rb_start = 0, rb_count = 0, pre_rb_cnt = 0;
+	int shift = 0, pre_mode = 0;
+	bool have_adapt = false;
+
+	msg3_dl_hint_sf = 0U;
+	int ret = riv_to_rb((rar->ul_grant >> 9) & 1023U, LTE20_NPRB, &rb_start, &rb_count) ?
+		  -EINVAL : msg3_pusch_map(rb_start, rb_count, &render_rb, &shift);
+	if (ret != 0) return ret;
+	for (unsigned k = 0; k < max_rounds; k++) {
+		const uint32_t tx_sf = rar_sf + 6U + delay + 8U * k;
+		const unsigned want_rv = have_adapt ? adapt_rv : redundancy[fired & 3U];
+		const int64_t rem_us = (int64_t)(lte20_rx_cycle(&cell, tx_sf) - sdr_cycles64()) / (int64_t)cycles_per_us;
+		int eff_pre = 0;
+
+		if (pre_mode == 2 && want_rv == pre_rv && rb_count == pre_rb_cnt && mcs == pre_mcs &&
+		    abs(shift + (int)render_rb - (int)pre_render) <= 49) {
+			eff_pre = 2;
+		} else if (pre_mode == 1 && want_rv == pre_rv && rb_count == pre_rb_cnt && mcs == pre_mcs &&
+			   render_rb == pre_render && cur_dmrs == 0U) {
+			eff_pre = 1;
+		}
+		if (pre_mode == 2 && eff_pre != 2) msg3_real_stage_cancel();
+		pre_mode = 0;
+		const int64_t min_rem = eff_pre == 2 ? 700 : (eff_pre == 1 ? 1500 : (shift == 0 ? 1900 : 2150));
+		if (rem_us <= min_rem) {
+			if (k + 1U < max_rounds) {
+				pre_rb_cnt = rb_count, pre_mcs = mcs, pre_render = render_rb;
+				pre_rv = have_adapt ? adapt_rv : redundancy[fired & 3U];
+				pre_mode = msg3_prestage_next(ccch, rar, tx_sf + 8U, tx_sf + 8U,
+							      render_rb, rb_count, mcs, pre_rv);
+			}
+			continue;
+		}
+		ret = msg3_encode_and_fire(ccch, rar, tx_sf, render_rb, rb_count, mcs, want_rv,
+					   cur_dmrs, shift, eff_pre, pre_render);
+		if (ret == -ETIME) {
+			ret = 0;
+			continue;
+		}
+		if (ret != 0) return ret;
+		*msg3_sf = tx_sf;
+		fired++;
+		if (k + 1U < max_rounds) {
+			pre_rb_cnt = rb_count, pre_mcs = mcs, pre_render = render_rb;
+			pre_rv = have_adapt ? (adapt_rv < 3U ? adapt_rv + 1U : 0U) : redundancy[fired & 3U];
+			pre_mode = msg3_prestage_next(ccch, rar, tx_sf + 8U, tx_sf + 4U,
+						      render_rb, rb_count, mcs, pre_rv);
+		}
+		if (rach20_post_fire_fb(rar, k, max_rounds, tx_sf, &rb_start, &rb_count, &mcs,
+					&render_rb, &shift, &cur_dmrs, &adapt_rv, &have_adapt, &pre_mode)) {
+			break;
+		}
+	}
+	if (pre_mode == 2) msg3_real_stage_cancel();
+	return fired > 0U ? 0 : -ETIME;
+}
+
+static int rach20_try_rar(uint32_t prach_sf, uint32_t rar_sf, uint8_t *block, size_t cap,
+			  struct esp_sdr_rar *rar)
+{
+	struct lte20_control control = {0};
+	struct esp_sdr_rar rars[4];
+	unsigned bi_ms = 0U;
+	const int length = lte20_rx_block(&cell, rar_sf, (uint16_t)(1U + prach_sf % 10U), block, cap, &control);
+
+	if (length <= 0) return -ENOMSG;
+	const int count = esp_sdr_rar_parse_with_backoff(block, (size_t)length, rars, 4, &bi_ms);
+	for (int i = 0; i < count; i++) {
+		if (rars[i].rapid == rapid) {
+			*rar = rars[i];
+			return 0;
+		}
+	}
+	return -ENOMSG;
+}
+
+static int rach20_read_rar(uint32_t prach_sf, uint8_t *block, size_t cap,
+			   struct esp_sdr_rar *rar, uint32_t *rar_sf_out)
+{
+	static const uint8_t rar_order[6] = {4, 5, 6, 3, 7, 8};
+	static uint32_t rar_lock_key;
+	static uint8_t rar_lock_off, rar_pref = 4U, rar_rot;
+	const uint32_t key = (uint32_t)LTE20_PCI << 16 | LTE20_DL_MHZ;
+	const unsigned win = lte20_sib2.rar_window >= 2U ? MIN((unsigned)lte20_sib2.rar_window, 10U) : 5U;
+	const unsigned max_off = 2U + win;
+
+	if (rar_lock_key != key) {
+		rar_lock_key = key;
+		rar_lock_off = 0U;
+		rar_pref = 4U;
+	}
+	const unsigned off0 = rar_lock_off ? rar_lock_off :
+			      ((rar_pref >= 3U && rar_pref <= max_off) ? rar_pref : (4U <= max_off ? 4U : 3U));
+	const uint32_t sf0 = prach_sf + off0;
+	if (rach20_try_rar(prach_sf, sf0, block, cap, rar) == 0) {
+		rar_lock_off = (uint8_t)off0;
+		*rar_sf_out = sf0;
+		return 0;
+	}
+	if (rar_lock_off != 0U) return -ENOMSG;
+	const uint32_t soon = sf_after(900);
+	if (soon >= prach_sf + 3U && soon <= prach_sf + MIN(max_off, 8U) && soon != sf0) {
+		if (rach20_try_rar(prach_sf, soon, block, cap, rar) == 0) {
+			rar_lock_off = (uint8_t)(soon - prach_sf);
+			*rar_sf_out = soon;
+			return 0;
+		}
+	}
+	for (unsigned k = 0; k < 6U; k++) {
+		const uint8_t cand = rar_order[++rar_rot % 6U];
+		if (cand <= max_off) {
+			rar_pref = cand;
+			break;
+		}
+	}
+	return -ENOMSG;
+}
+
 /* PRACH, RAR and the Msg3 (MAC PDU from ccch). 0 with *rar and the Msg3's subframe in *msg3_sf. */
 static int rach20(const uint8_t *ccch, uint8_t *block, size_t cap, struct esp_sdr_rar *rar,
 		  uint32_t *msg3_sf)
 {
-	static const uint8_t redundancy[] = {0, 2, 3, 1};
-	struct lte20_control control = {0};
-	struct esp_sdr_rar rars[4];
 	const float prach_cfo = lte20_ul_cfo_hz(cell.cfo_hz, a.rest.dl_hz, a.rest.prach_hz);
-	uint32_t prach_sf = lte20_rx_next(&cell, 1, 0, 70000);
+	uint32_t prach_sf = lte20_rx_next(&cell, 1, 0, 22000);
+	uint32_t rar_sf = 0U;
 
+	(void)msg3_real_prepare_rach_request(ccch);
 	while (!esp_sdr_prach_format0_opportunity(lte20_sib2.prach_index, (cell.sfn0 + prach_sf / 10U) % 1024U,
 						 prach_sf % 10U)) {
 		prach_sf++;
@@ -1212,41 +1485,9 @@ static int rach20(const uint8_t *ccch, uint8_t *block, size_t cap, struct esp_sd
 	int ret = lte_fire_prach(preamble, shift_hz, (uint32_t)lte20_rx_cycle(&cell, prach_sf), LTE20_PRACH_LO_MHZ, LTE20_DL_MHZ);
 
 	if (ret != 0) return ret;
-	const uint32_t rar_sf = prach_sf + 4U;
-	/* RA-RNTI = 1 + the PRACH's subframe (FDD). */
-	const int length = lte20_rx_block(&cell, rar_sf, (uint16_t)(1U + prach_sf % 10U), block, cap, &control);
-	const int count = length > 0 ? esp_sdr_rar_parse(block, (size_t)length, rars, 4) : 0;
-	int found = -1;
-
-	for (int i = 0; i < count; i++) {
-		if (rars[i].rapid == rapid) found = i;
-	}
-	if (found < 0) return -ENOMSG;
-	*rar = rars[found];
-	const unsigned riv = (rar->ul_grant >> 9) & 1023U, mcs = (rar->ul_grant >> 5) & 15U, delay = (rar->ul_grant >> 1) & 1U;
-	uint32_t rb_start, rb_count;
-	unsigned render_rb = 0, k;
-	int shift = 0;
-	uint32_t tx_sf = 0;
-
-	ret = riv_to_rb(riv, LTE20_NPRB, &rb_start, &rb_count) ? -EINVAL : lte20_pusch_map(rb_start, rb_count, &render_rb, &shift);
-	for (k = 0; ret == 0 && k < ARRAY_SIZE(redundancy); k++) {
-		tx_sf = rar_sf + 6U + delay + 8U * k;
-		if ((int64_t)(lte20_rx_cycle(&cell, tx_sf) - sdr_cycles64()) > 8400 * (int64_t)cycles_per_us) break;
-	}
-	if (ret == 0 && k == ARRAY_SIZE(redundancy)) ret = -ETIME;
-	if (ret == 0) {
-		struct esp_sdr_pusch_allocation grant = pusch(tx_sf, render_rb, rb_count, mcs);
-
-		grant.rnti = rar->temp_crnti;
-		grant.rv = redundancy[k];
-		ret = msg3_real_encode_request(&grant, ccch);
-		if (ret == 0) ret = render_frame();
-		if (ret == 0 && shift != 0) ret = msg3_real_stage_shift_rb(shift);
-	}
-	if (ret == 0) ret = lte_fire_pusch(uplink_at(tx_sf, (int)rar->timing_advance), LTE20_UL_MHZ, LTE20_DL_MHZ);
-	*msg3_sf = tx_sf;
-	return ret;
+	ret = rach20_read_rar(prach_sf, block, cap, rar, &rar_sf);
+	if (ret != 0) return ret;
+	return rach20_msg3_rounds(ccch, rar, rar_sf, msg3_sf);
 }
 
 /* PSS search without apps/cell_scan's FFT tables (48 KB): its 67 samples at 1 MS/s in four blocks, summed by power
@@ -1505,19 +1746,23 @@ static int access_try(const uint8_t *ccch, uint8_t *block, size_t cap)
 	a.ta = rar.timing_advance;
 	if (ret != 0) return ret;
 	reach(st_msg3);
-	/* The Msg4 comes 4 or 5 subframes after the Msg3, then 4 more copies 8 apart: the looks (5-9 ms each) go to the
-	 * copies by turns, then a later start, then anywhere. */
-	static const uint8_t msg4_at[] = {4, 13, 20, 29, 38};
+	/* The Msg4 comes 4 or 5 subframes after the Msg3 (or PHICH ACK hint), across all 8 HARQ phases. */
+	static const uint8_t msg4_at[] = {4, 13, 20, 29, 38, 5, 14, 21, 30, 39, 12, 28};
 	unsigned seen = 0, read = 0;
+	uint32_t aim_sf = msg3_dl_hint_sf;
 
 	a.sr.ours = false;
 	esp_sdr_dl_set_tm(2); /* until the setup (36.331 9.2.4) */
-	for (unsigned i = 0; i < 12U; i++) {
-		const uint32_t at = MAX(i < ARRAY_SIZE(msg4_at) ? tx_sf + msg4_at[i] : 0U, sf_after(1000));
+	for (unsigned i = 0; i < 16U; i++) {
+		const uint32_t min_at = sf_after(1000);
+		const uint32_t at = aim_sf >= min_at ? aim_sf :
+				    MAX(i < ARRAY_SIZE(msg4_at) ? tx_sf + msg4_at[i] : 0U, min_at);
 
+		aim_sf = 0U;
 		length = lte20_rx_block(&cell, at, a.rnti, block, cap, &control);
 		seen += control.dl_found;
 		read += length > 0;
+		if (control.dl_found && length <= 0) aim_sf = at + 8U;
 		ret = length > 0 ? s3_lte_msg4_setup(block, (size_t)length, ccch, &a.sr) : 0;
 		if (ret == -ECONNREFUSED) {
 			con_print("a20: the cell refuses the access for %u s", a.sr.wait_s);
@@ -1527,13 +1772,10 @@ static int access_try(const uint8_t *ccch, uint8_t *block, size_t cap)
 			a.msg4_sf = a.ms0 = at;
 			esp_sdr_dl_set_tm(a.sr.tm);
 			reach(st_msg4);
-			/* No HARQ ACK: the Msg4 is decoded 15 ms late and the copies' DCIs move; the eNB grants ~84 ms on
-			 * (1 PRB) without one. Nothing may delay the return: a 16 ms pause here (any PUCCH, or a sleep) lost
-			 * the first grants for 0.1-2 s. */
 			return 0;
 		}
 	}
-	con_print("a20: no Msg4: of 12 looks %u with a DCI for us, %u blocks read, the last one's answer %d", seen, read, ret);
+	con_print("a20: no Msg4: of 16 looks %u with a DCI for us, %u blocks read, the last one's answer %d", seen, read, ret);
 	return -ENOMSG;
 }
 

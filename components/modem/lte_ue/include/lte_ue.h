@@ -132,6 +132,14 @@ void lte_ue_status(const lte_ue_t *ue, struct lte_ue_status *out);
 /* One short sentence for err; never NULL. */
 const char *lte_ue_err_text(lte_ue_err_t err);
 
+/* Runtime PRACH-to-PUSCH/PUCCH timing offset in microseconds (default -3 us, clamped to [-30, +30]). */
+void lte_ue_set_ul_offset_us(int us);
+int lte_ue_get_ul_offset_us(void);
+
+/* Optional fixed RX gain override (0..78 dB index; -1 keeps automatic gain control). */
+void lte_ue_set_rx_gain(int gain);
+int lte_ue_get_rx_gain(void);
+
 /*
  * lte_ue_hold: a held link carrying IPv4 packets each way (lte_netif puts lwIP on top).
  * Signs in, then keeps the link until keep says no, a packet is lost for good or the tower is gone. Blocks on the radio task; callbacks run there between radio passes: keep them

@@ -88,6 +88,32 @@ lte_ue_err_t lte_ue_start(const struct lte_ue_config *config, lte_ue_t **handle)
 	return LTE_UE_OK;
 }
 
+static int g_ul_offset_us = -3;
+static int g_rx_gain_override = -1;
+
+void lte_ue_set_ul_offset_us(int us)
+{
+	if (us < -30) us = -30;
+	if (us > 30) us = 30;
+	g_ul_offset_us = us;
+}
+
+int lte_ue_get_ul_offset_us(void)
+{
+	return g_ul_offset_us;
+}
+
+void lte_ue_set_rx_gain(int gain)
+{
+	if (gain < 0) g_rx_gain_override = -1;
+	else g_rx_gain_override = gain > 78 ? 78 : gain;
+}
+
+int lte_ue_get_rx_gain(void)
+{
+	return g_rx_gain_override;
+}
+
 lte_ue_err_t lte_ue_disconnect(lte_ue_t *ue)
 {
 	if (!started(ue)) return LTE_UE_ERR_INVALID_ARGUMENT;
