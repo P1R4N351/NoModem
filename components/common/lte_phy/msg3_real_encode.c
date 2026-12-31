@@ -14,6 +14,12 @@
 #include <errno.h>
 
 #include "sdr_os.h"
+#if defined(ESP_PLATFORM)
+#include "esp_attr.h"
+#endif
+#ifndef EXT_RAM_BSS_ATTR
+#define EXT_RAM_BSS_ATTR
+#endif
 
 #include <esp_sdr/dl_decode.h>
 #include <esp_sdr/msg3_real.h>
@@ -360,8 +366,12 @@ out:
   return ret;
 }
 
-/* Precompute the pending CCCH message for the two cell grant families. */
-static uint8_t rach_bits[4][2][12 * 48 * 2];
+/* Precompute the pending CCCH message for the common cell grant families. */
+#if defined(ESP_PLATFORM) && CONFIG_SPIRAM
+static EXT_RAM_BSS_ATTR uint8_t rach_bits[4][3][12 * 48 * 2];
+#else
+static uint8_t rach_bits[4][3][12 * 48 * 2];
+#endif
 static uint8_t rach_request[ESP_SDR_MSG3_CCCH_BYTES];
 static bool rach_bits_ready;
 
@@ -372,9 +382,10 @@ static bool rach_cache_matches(const uint8_t *request)
 
 static int rach_bit_cache_index(uint32_t l_crbs, uint32_t mcs)
 {
-#if !CONFIG_LTE_CELL_20MHZ /* that phone prepares none: their 9 KB stay out of its image */
+#if !CONFIG_LTE_CELL_20MHZ || !defined(ESP_PLATFORM) || CONFIG_SPIRAM
   if (l_crbs == 3 && mcs == 0) return 0;
   if (l_crbs == 4 && mcs == 5) return 1;
+  if (l_crbs == 2 && mcs == 2) return 2;
 #endif
   return -1;
 }
@@ -397,6 +408,10 @@ int msg3_real_prepare_rach_request(const uint8_t *request)
     if (ret == 0) {
       ret = ulsch_build_interleaved(rach_bits[rv][1], srsran_ra_tbs_from_idx(5, 4),
                                     48, 2, rv, NULL, request, NULL);
+    }
+    if (ret == 0) {
+      ret = ulsch_build_interleaved(rach_bits[rv][2], srsran_ra_tbs_from_idx(2, 2),
+                                    24, 2, rv, NULL, request, NULL);
     }
     if (ret != 0) return ret;
   }

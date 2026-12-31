@@ -3,6 +3,12 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(ESP_PLATFORM)
+#include "esp_attr.h"
+#endif
+#ifndef DRAM_ATTR
+#define DRAM_ATTR
+#endif
 #include "pie_kernels.h"
 
 #define PIE_MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -28,7 +34,7 @@
   PIE_CTL(b), PIE_CTL(b + 1), PIE_CTL(b + 2), PIE_CTL(b + 3), PIE_CTL(b + 4), PIE_CTL(b + 5),   \
   PIE_CTL(b + 6), PIE_CTL(b + 7), PIE_CTL(b + 8), PIE_CTL(b + 9)
 
-static const struct pie_pack_table pie_pack_table_flash = {
+static DRAM_ATTR const struct pie_pack_table pie_pack_table_flash = {
   .coef = { PIE_E10(0), PIE_E10(10), PIE_E10(20), PIE_E10(30), PIE_E10(40), PIE_E10(50),
             PIE_E10(60), PIE_E10(70), PIE_E10(80), PIE_E10(90), PIE_E10(100), PIE_E10(110),
             PIE_ENTRY(120), PIE_ENTRY(121), PIE_ENTRY(122), PIE_ENTRY(123), PIE_ENTRY(124),
