@@ -1358,7 +1358,7 @@ static int rach20_msg3_rounds(const uint8_t *ccch, const struct esp_sdr_rar *rar
 	if (ret != 0) return ret;
 	for (unsigned k = 0; k < max_rounds; k++) {
 		const uint32_t tx_sf = rar_sf + 6U + delay + 8U * k;
-		const unsigned want_rv = have_adapt ? adapt_rv : redundancy[fired & 3U];
+		const unsigned want_rv = have_adapt ? adapt_rv : redundancy[k & 3U];
 		const int64_t rem_us = (int64_t)(lte20_rx_cycle(&cell, tx_sf) - sdr_cycles64()) / (int64_t)cycles_per_us;
 		int eff_pre = 0;
 
@@ -1375,7 +1375,7 @@ static int rach20_msg3_rounds(const uint8_t *ccch, const struct esp_sdr_rar *rar
 		if (rem_us <= min_rem) {
 			if (k + 1U < max_rounds) {
 				pre_rb_cnt = rb_count, pre_mcs = mcs, pre_render = render_rb;
-				pre_rv = have_adapt ? adapt_rv : redundancy[fired & 3U];
+				pre_rv = have_adapt ? adapt_rv : redundancy[(k + 1U) & 3U];
 				pre_mode = msg3_prestage_next(ccch, rar, tx_sf + 8U, tx_sf + 8U,
 							      render_rb, rb_count, mcs, pre_rv);
 			}
@@ -1392,7 +1392,7 @@ static int rach20_msg3_rounds(const uint8_t *ccch, const struct esp_sdr_rar *rar
 		fired++;
 		if (k + 1U < max_rounds) {
 			pre_rb_cnt = rb_count, pre_mcs = mcs, pre_render = render_rb;
-			pre_rv = have_adapt ? (adapt_rv < 3U ? adapt_rv + 1U : 0U) : redundancy[fired & 3U];
+			pre_rv = have_adapt ? (adapt_rv < 3U ? adapt_rv + 1U : 0U) : redundancy[(k + 1U) & 3U];
 			pre_mode = msg3_prestage_next(ccch, rar, tx_sf + 8U, tx_sf + 4U,
 						      render_rb, rb_count, mcs, pre_rv);
 		}
@@ -1478,6 +1478,11 @@ static int rach20(const uint8_t *ccch, uint8_t *block, size_t cap, struct esp_sd
 	while (!esp_sdr_prach_format0_opportunity(lte20_sib2.prach_index, (cell.sfn0 + prach_sf / 10U) % 1024U,
 						 prach_sf % 10U)) {
 		prach_sf++;
+	}
+	if (prach_sf > cell.steered_sf + 200U && prach_sf > sf_after(16000)) {
+		struct esp_sdr_rx_span steer_sp;
+		int steer_start = 0;
+		(void)lte20_rx_capture(&cell, prach_sf - 14U, LTE20_SF_CAPTURE, &steer_sp, &steer_start);
 	}
 	/* The preamble is made for RB 7 of 50 PRB (phy10_prach.c). */
 	const float shift_hz = prach_cfo + ((float)LTE20_PRACH_RB - LTE20_PRACH_FIXTURE_RB) * lte_rb_hz +
