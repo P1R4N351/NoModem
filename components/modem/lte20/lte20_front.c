@@ -44,7 +44,16 @@ void *l20_alloc(size_t n)
 
 	if (p != NULL) return p;
 #endif
-	return heap_caps_aligned_alloc(16, n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+	void *q = NULL;
+#if CONFIG_SPIRAM
+	if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) > n + 32768U) {
+		q = heap_caps_aligned_alloc(16, n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+	}
+	if (q == NULL) q = heap_caps_aligned_alloc(16, n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+	q = heap_caps_aligned_alloc(16, n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+#endif
+	return q;
 }
 
 int lte20_init(void)
