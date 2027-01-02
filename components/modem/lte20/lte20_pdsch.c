@@ -187,6 +187,26 @@ static struct pusch_workspace turbo_workspace(void **heap)
 #endif
 }
 
+static int pdsch_try_turbo(const struct dematch *d, int K, int outlen, int halves,
+			   size_t tb_bytes, uint8_t *out, size_t cap)
+{
+	if (tb_bytes == 0U || cap < tb_bytes || K < (int)(tb_bytes * 8U)) return -ENOSPC;
+	void *heap = NULL;
+	struct pusch_workspace saved = pusch_arena_exchange(turbo_workspace(&heap));
+	int8_t *in = pusch_arena_alloc((uint32_t)outlen);
+	uint8_t *tmp = pusch_arena_alloc((uint32_t)(K / 8 + 16));
+	int ret = -ENOMEM;
+
+	if (in != NULL && tmp != NULL) {
+		rm_collect(in, d->wb, outlen / 3, d->nrows, d->ndummy, 0);
+		ret = lte_turbo_arena(in, K, halves, tmp);
+		if (ret == 1) memcpy(out, tmp, tb_bytes);
+	}
+	(void)pusch_arena_exchange(saved);
+	free(heap);
+	return ret;
+}
+
 int lte20_pdsch(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 		const struct lte20_control *control, const struct lte20_dl_grant *grant,
 		uint8_t *out, size_t cap)
@@ -208,8 +228,15 @@ int lte20_pdsch(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 	    seg.F != 0U || seg.K1 != (uint32_t)K) {
 		return -ENOTSUP;
 	}
-	if (cap < (size_t)grant->tbs / 8U) return -ENOSPC;
-	if ((uint32_t)(start + l20_symbol_end(13)) > span->count) return -ENODATA;
+	const size_t tb_bytes = (size_t)grant->tbs / 8U;
+
+	if (cap < tb_bytes) return -ENOSPC;
+	const bool is_rar = !l20_tdd && grant->rnti >= 1U && grant->rnti <= 10U;
+	const bool half_sf = is_rar &&
+			     (uint32_t)(start + l20_symbol_end(13)) > span->count &&
+			     (uint32_t)(start + l20_symbol_end(7)) <= span->count;
+	const int sym_end = half_sf ? 8 : 14;
+	if (!half_sf && (uint32_t)(start + l20_symbol_end(13)) > span->count) return -ENODATA;
 
 	/* Pilot grid over the allocation: 4 points per PRB and port, one more each side. pil[slot][port][point]: slot 0
 	 * symbols 0 and 4, slot 1 symbols 7 and 11 (0.5 ms later); slot 0 becomes the channel. */
@@ -230,14 +257,15 @@ int lte20_pdsch(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 #define PIL(slot, port, g) (pil + (((slot) * 2 + (port)) * np + (g)) * 2)
 	order[norder++] = 4;
 	order[norder++] = 7;
-	order[norder++] = 11;
-	for (int l = cfi; l < 14; l++) order[norder++] = (uint8_t)l;
+	if (!half_sf) order[norder++] = 11;
+	for (int l = cfi; l < sym_end; l++) order[norder++] = (uint8_t)l;
 	static const int crs_symbol[4] = {0, 4, 7, 11};
 	const int first0[2] = {cs->first0, cs->first1};
+	const int ncrs = half_sf ? 3 : 4;
 	const int16_t *buf = NULL;
 
 	l20_stream_open(&stream, span, start, cs->shift, order, norder);
-	for (int c = 0; c < 4; c++) {
+	for (int c = 0; c < ncrs; c++) {
 		const int l = crs_symbol[c];
 
 		if (c > 0) {
@@ -295,8 +323,11 @@ int lte20_pdsch(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 			const int k = kp0 + 3 * g, la = (k - first0[port]) % 6 == 0 ? 0 : 4;
 			int16_t *a = PIL(0, port, g);
 			const int16_t *b = PIL(1, port, g);
-			const cf v = (((float)a[0] + (float)a[1] * I) * cexpf(-I * SYMBOL_TURN(la)) +
-				      ((float)b[0] + (float)b[1] * I) * cexpf(-I * SYMBOL_TURN(la + 7))) * 0.5f;
+			const bool have_b = !half_sf || la == 0;
+			const cf v = have_b ?
+				     (((float)a[0] + (float)a[1] * I) * cexpf(-I * SYMBOL_TURN(la)) +
+				      ((float)b[0] + (float)b[1] * I) * cexpf(-I * SYMBOL_TURN(la + 7))) * 0.5f :
+				     ((float)a[0] + (float)a[1] * I) * cexpf(-I * SYMBOL_TURN(la));
 
 			a[0] = (int16_t)crealf(v);
 			a[1] = (int16_t)cimagf(v);
@@ -398,7 +429,7 @@ int lte20_pdsch(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 	unsigned pair = 0; /* transmit diversity RE pairs so far: with 4 ports even ones on ports 0/2, odd on 1/3 */
 #endif
 
-	for (int l = cfi; l < 14; l++) {
+	for (int l = cfi; l < sym_end; l++) {
 		const bool crs = has_crs(l), reserved = centre_reserved(sf, l);
 		const cf rot = cexpf(-I * SYMBOL_TURN(l));
 
@@ -473,6 +504,27 @@ int lte20_pdsch(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 				}
 			}
 			if (pass == 0) unit = sums[1] > 0.0f ? sums[0] / (sums[1] * (qm == 4 ? 4.0f : 8.0f)) : 0.0f;
+		}
+		if (is_rar && grant->rv == 0U && l == 5 && (e_bits - d.left) >= outlen + outlen / 4) {
+			if (pdsch_try_turbo(&d, K, outlen, 3, tb_bytes, out, cap) == 1) {
+				harq_after(grant, d.wb, d.Ncb, true, 1.0f);
+				ret = (int)tb_bytes;
+				goto done;
+			}
+		}
+		if (l == 7 && (half_sf || (grant->rv == 0U && qm == 2 && (is_rar || K <= 264)))) {
+			const int ok = (e_bits - d.left) >= outlen ?
+				       pdsch_try_turbo(&d, K, outlen, (half_sf || is_rar) ? 4 : 2, tb_bytes, out, cap) : 0;
+
+			if (ok == 1) {
+				harq_after(grant, d.wb, d.Ncb, true, 1.0f);
+				ret = (int)tb_bytes;
+				goto done;
+			}
+			if (half_sf) {
+				ret = -EBADMSG;
+				goto done;
+			}
 		}
 	}
 #undef SYMBOL_TURN

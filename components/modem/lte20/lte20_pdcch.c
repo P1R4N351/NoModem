@@ -650,11 +650,12 @@ int lte20_control(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 	/* Candidates: common space, then the C-RNTI UE space (36.213 9.1.1). */
 	struct { uint8_t cce, level; bool ue; } list[6 + 22] = {0};
 	int n = 0;
-	const bool common_only = common_rnti(req->rnti);
+	const bool common_r = common_rnti(req->rnti);
+	const bool css_only = common_r || (req->want & LTE20_WANT_CSS) != 0U;
 	const bool want_dl = (req->want & LTE20_WANT_DL) != 0U, want_ul = (req->want & LTE20_WANT_UL) != 0U;
 
 	/* LTE20_WANT_FAST: UE space first, widest first (a wide DCI's start also decodes as a narrower one). */
-	const bool fast = (req->want & LTE20_WANT_FAST) != 0U && !common_only;
+	const bool fast = (req->want & LTE20_WANT_FAST) != 0U && !css_only;
 
 	for (int pass = 0; pass < 2; pass++) {
 		if ((pass == 0) != fast) {
@@ -666,7 +667,7 @@ int lte20_control(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 				list[n].cce = (uint8_t)c;
 				list[n++].level = 8;
 			}
-		} else if (!common_only) {
+		} else if (!css_only) {
 			uint32_t y = req->rnti;
 
 			for (unsigned k = 0; k <= sf; k++) y = (39827U * y) % 65537U;
@@ -704,11 +705,11 @@ int lte20_control(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 		}
 		/* Formats 0 and 1A share a size; format 2 is UE space only. */
 		if (decode(s, list[i].cce, list[i].level, dci_bits, bits, &rnti, l20.trace)) {
-			if (rnti == req->rnti && want_dl && !common_only && parse_order(bits, out)) {
+			if (rnti == req->rnti && want_dl && !common_r && parse_order(bits, out)) {
 			} else if (rnti == req->rnti && want_dl && !out->dl_found &&
 				   parse_1a(bits, rnti, &out->dl)) {
 				out->dl_found = true;
-			} else if (rnti == req->rnti && want_ul && !out->ul_found && !common_only &&
+			} else if (rnti == req->rnti && want_ul && !out->ul_found && !common_r &&
 				   parse_0(bits, &out->ul)) {
 				out->ul_found = true;
 			}

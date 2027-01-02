@@ -170,12 +170,14 @@ int lte20_rx_capture(struct lte20_cell *cell, uint32_t sf_abs, unsigned samples,
 	/* Control looks feed neither clock nor frequency: on the empty symbols of an idle subframe the crystal's harmonic at
 	 * 2680 MHz passes for a lock at -5 kHz. */
 	if (tracked && !full) return 0;
+	const uint32_t dt_sf = sf_abs >= cell->steered_sf ? sf_abs - cell->steered_sf : 300U;
+	const int rad = CLAMP(32 + (int)(dt_sf / 2U), 32, 300);
 	int refined = wide ? lte20_refine(span, lead, lead - 8, &locked, &cfo) :
-			     lte20_refine(span, nominal, tracked ? 300 : 100, &locked, &cfo);
+			     lte20_refine(span, nominal, tracked ? rad : 100, &locked, &cfo);
 
-	if (tracked) { /* symbols 0 and 4 of each slot carry CRS in every subframe: two measures, 20,000 samples apart */
+	if (tracked && dt_sf >= 150U && samples >= LTE20_SF_CAPTURE) { /* symbols 0 and 4 of each slot carry CRS in every subframe: two measures, 20,000 samples apart */
 		bool second = false;
-		const int other = lte20_refine(span, nominal + 20000, 300, &second, NULL) - 20000;
+		const int other = lte20_refine(span, nominal + 20000, rad, &second, NULL) - 20000;
 
 		locked = locked && second && abs(other - refined) <= 6;
 		refined = (refined + other) / 2;
@@ -227,7 +229,10 @@ static int rx_block(struct lte20_cell *cell, uint32_t sf_abs, uint16_t rnti, uin
 int lte20_rx_block(struct lte20_cell *cell, uint32_t sf_abs, uint16_t rnti, uint8_t *out, size_t cap,
 		   struct lte20_control *control)
 {
-	return rx_block(cell, sf_abs, rnti, LTE20_WANT_DL, out, cap, control);
+	const bool fast_rar = rnti >= 1U && rnti <= 10U && cell->cal_known[1];
+	const uint8_t want = fast_rar ? (LTE20_WANT_DL | LTE20_WANT_CSS) : LTE20_WANT_DL;
+
+	return rx_block(cell, sf_abs, rnti, want, out, cap, control);
 }
 
 int lte20_rx_sib1(struct lte20_cell *cell, uint32_t sf_abs, uint8_t *out, size_t cap,
